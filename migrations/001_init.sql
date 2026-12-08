@@ -17,18 +17,15 @@ create table if not exists ticket_entries (
 create index if not exists idx_ticket_entries_show_date on ticket_entries (show_date);
 create index if not exists idx_ticket_entries_type_status on ticket_entries (entry_type, status);
 
-create table if not exists app_config (
-  key text primary key,
-  value text not null
-);
-
-insert into app_config (key, value) values
-  ('gate_salt', 'f60ab1f1a71205689bd24572f7a7ef70'),
-  ('gate_hash', '7bf1acd1abde2bcbbb297f827c5f7ede09a1f2b1465e01e9ad18778af3be557b11b8c4273eb062202472f8be03c022f165aca6a00efb91c126a6e37d84edad32')
-on conflict (key) do nothing;
-
 create table if not exists app_secrets (
   key text primary key,
   value text not null,
   created_at timestamptz not null default now()
+);
+
+create table if not exists auth_rate_limits (
+  ip_key text primary key,
+  attempts integer not null default 0,
+  window_start timestamptz not null default now(),
+  blocked_until timestamptz
 );

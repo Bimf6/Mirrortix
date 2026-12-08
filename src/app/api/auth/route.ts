@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import {
+  checkAuthRateLimit,
+  clearAuthRateLimit,
   createSessionToken,
+  getClientIpKey,
+  isSitePasswordConfigured,
+  recordFailedAuthAttempt,
   SESSION_COOKIE_NAME,
   verifyGatePassword,
   verifySameOriginRequest,
@@ -11,6 +16,28 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Forbidden origin" }, { status: 403 });
   }
 
+  const ipKey = getClientIpKey(request);
+  const limit = await checkAuthRateLimit(ipKey);
+  if (!limit.allowed) {
+    return NextResponse.json(
+      { error: "Too many login attempts. Please try again later." },
+      {
+        status: 429,
+        headers: { "Retry-After": String(limit.retryAfterSeconds) },
+      },
+    );
+  }
+
+  if (!isSitePasswordConfigured()) {
+    return NextResponse.json(
+      {
+        error:
+          "Site password is not configured yet. Please set SITE_PASSWORD in Grok Build Secrets.",
+      },
+      { status: 503 },
+    );
+  }
+
   let body: { password?: unknown };
   try {
     body = (await request.json()) as { password?: unknown };
@@ -19,13 +46,25 @@ export async function POST(request: Request) {
   }
 
   const password = typeof body.password === "string" ? body.password : "";
-  const valid = await verifyGatePassword(password);
+  const valid = verifyGatePassword(password);
   if (!valid) {
+    const failed = await recordFailedAuthAttempt(ipKey);
+    if (failed.blocked) {
+      return NextResponse.json(
+        { error: "Too many login attempts. Please try again later." },
+        {
+          status: 429,
+          headers: { "Retry-After": String(failed.retryAfterSeconds) },
+        },
+      );
+    }
     return NextResponse.json(
       { error: "Incorrect password. Please try again." },
       { status: 401 },
     );
   }
+
+  await clearAuthRateLimit(ipKey);
 
   const token = await createSessionToken();
   const isHttps =

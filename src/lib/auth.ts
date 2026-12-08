@@ -4,6 +4,8 @@ import { sql } from "./db";
 
 export const SESSION_COOKIE_NAME = "mirror_tix_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14;
+const MAX_AUTH_ATTEMPTS = 10;
+const RATE_WINDOW_MS = 15 * 60 * 1000;
 
 const secretCache = globalThis as unknown as {
   signingSecret?: string;
@@ -37,29 +39,105 @@ async function getSigningSecret(): Promise<string> {
   return resolved;
 }
 
-export async function verifyGatePassword(input: string): Promise<boolean> {
-  const candidate = input.trim();
-  if (!candidate) return false;
+export function isSitePasswordConfigured(): boolean {
+  return Boolean(process.env.SITE_PASSWORD?.trim());
+}
 
+export function verifyGatePassword(input: string): boolean {
+  const candidate = input.trim();
   const envPassword = process.env.SITE_PASSWORD?.trim();
-  if (envPassword) {
-    const a = crypto.createHash("sha256").update(candidate).digest();
-    const b = crypto.createHash("sha256").update(envPassword).digest();
-    return crypto.timingSafeEqual(a, b);
+  if (!candidate || !envPassword) return false;
+
+  const a = crypto.createHash("sha256").update(candidate).digest();
+  const b = crypto.createHash("sha256").update(envPassword).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function getClientIpKey(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  const rawIp =
+    forwarded?.split(",")[0]?.trim() ||
+    request.headers.get("x-real-ip")?.trim() ||
+    "unknown";
+  return crypto.createHash("sha256").update(rawIp).digest("hex");
+}
+
+export async function checkAuthRateLimit(ipKey: string): Promise<{
+  allowed: boolean;
+  retryAfterSeconds: number;
+}> {
+  const rows = await sql<{
+    attempts: number;
+    window_start: string | Date;
+    blocked_until: string | Date | null;
+  }>(
+    "select attempts, window_start, blocked_until from auth_rate_limits where ip_key = $1",
+    [ipKey],
+  );
+  const row = rows[0];
+  if (!row) return { allowed: true, retryAfterSeconds: 0 };
+
+  const nowMs = Date.now();
+  if (row.blocked_until) {
+    const blockedMs = new Date(row.blocked_until).getTime();
+    if (blockedMs > nowMs) {
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((blockedMs - nowMs) / 1000)),
+      };
+    }
   }
 
-  const rows = await sql<{ key: string; value: string }>(
-    "select key, value from app_config where key in ($1, $2)",
-    ["gate_salt", "gate_hash"],
-  );
-  const salt = rows.find((r) => r.key === "gate_salt")?.value;
-  const expectedHex = rows.find((r) => r.key === "gate_hash")?.value;
-  if (!salt || !expectedHex) return false;
+  return { allowed: true, retryAfterSeconds: 0 };
+}
 
-  const derived = crypto.scryptSync(candidate, salt, 64);
-  const expected = Buffer.from(expectedHex, "hex");
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+export async function recordFailedAuthAttempt(ipKey: string): Promise<{
+  blocked: boolean;
+  retryAfterSeconds: number;
+}> {
+  await sql(
+    "delete from auth_rate_limits where window_start < now() - interval '24 hours'",
+  );
+
+  const rows = await sql<{
+    attempts: number;
+    window_start: string | Date;
+  }>(
+    "select attempts, window_start from auth_rate_limits where ip_key = $1",
+    [ipKey],
+  );
+
+  const nowMs = Date.now();
+  const row = rows[0];
+  const windowExpired =
+    !row || nowMs - new Date(row.window_start).getTime() > RATE_WINDOW_MS;
+  const nextAttempts = windowExpired ? 1 : row.attempts + 1;
+  const shouldBlock = nextAttempts >= MAX_AUTH_ATTEMPTS;
+  const blockedUntil = shouldBlock
+    ? new Date(nowMs + RATE_WINDOW_MS).toISOString()
+    : null;
+  const windowStart = windowExpired
+    ? new Date(nowMs).toISOString()
+    : new Date(row.window_start).toISOString();
+
+  await sql(
+    `insert into auth_rate_limits (ip_key, attempts, window_start, blocked_until)
+     values ($1, $2, $3, $4)
+     on conflict (ip_key) do update set
+       attempts = excluded.attempts,
+       window_start = excluded.window_start,
+       blocked_until = excluded.blocked_until`,
+    [ipKey, nextAttempts, windowStart, blockedUntil],
+  );
+
+  return {
+    blocked: shouldBlock,
+    retryAfterSeconds: shouldBlock ? Math.ceil(RATE_WINDOW_MS / 1000) : 0,
+  };
+}
+
+export async function clearAuthRateLimit(ipKey: string): Promise<void> {
+  await sql("delete from auth_rate_limits where ip_key = $1", [ipKey]);
 }
 
 export async function createSessionToken(): Promise<string> {
